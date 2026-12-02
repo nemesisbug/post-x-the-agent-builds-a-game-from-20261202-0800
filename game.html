@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DONUT DASH — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #2b1a3d; height: 100%; overflow: hidden; }
+  #wrap { position: relative; width: 100vw; height: 100vh; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hint {
+    position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+    font: 600 20px/1.2 system-ui, sans-serif; color: #fff8; letter-spacing: .04em;
+    text-shadow: 0 2px 8px #0009; pointer-events: none; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1920" height="1080"></canvas>
+  <div id="hint">SPACE / CLICK / TAP to jump &nbsp;·&nbsp; catch sprinkles, dodge the coffee</div>
+</div>
+<script>
+'use strict';
+// DONUT DASH — built from ONE prompt:
+// "Build me a tiny browser game: a donut runs and jumps over coffee spills,
+// collects sprinkles, speed rises, 3 lives, high score. Make it cute, fast,
+// and actually fun."
+//
+// A donut rolls along a bakery counter. Coffee spills and forks are the
+// hazards; sprinkles are the points. One button: jump.
+
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1920, H = 1080;
+const GROUND_Y = 880;
+const GRAVITY = 2.6;
+const JUMP_V = -30;
+
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+let seed = parseInt(params.get('seed') || '7', 10) || 7;
+function rnd() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+
+const state = {
+  mode: 'title',        // title | play | over
+  score: 0,             // distance + sprinkles
+  sprinkles: 0,
+  lives: 3,
+  speed: 9,
+  dist: 0,
+  best: 0,
+  time: 0,
+  items: [],            // falling hazards / pickups on the track
+  parts: [],            // juice particles
+  shake: 0,
+};
+try { state.best = parseInt(localStorage.getItem('donut-dash-best') || '0', 10) || 0; } catch (e) {}
+window.state = state;
+
+const donut = { x: 320, y: GROUND_Y - 62, vy: 0, r: 62, rot: 0, onGround: true, squash: 0 };
+let spawnT = 0;
+let flash = 0;
+
+function reset() {
+  state.mode = 'play';
+  state.score = 0; state.sprinkles = 0; state.lives = 3;
+  state.speed = 9; state.dist = 0; state.time = 0;
+  state.items = []; state.parts = [];
+  donut.y = GROUND_Y - donut.r; donut.vy = 0; donut.rot = 0; donut.onGround = true;
+  spawnT = 0; flash = 0;
+}
+
+function jump() {
+  if (state.mode === 'title') { reset(); return; }
+  if (state.mode === 'over') { reset(); return; }
+  if (donut.onGround) {
+    donut.vy = JUMP_V;
+    donut.onGround = false;
+    donut.squash = -0.18;
+    burst(donut.x, GROUND_Y, 6, '#fff');
+  }
+}
+
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    state.parts.push({ x, y, vx: (rnd() - 0.5) * 10, vy: -rnd() * 8 - 2, life: 24 + rnd() * 14, color });
+  }
+}
+
+function spawnItem() {
+  const roll = rnd();
+  const kind = roll < 0.52 ? 'spill' : roll < 0.78 ? 'fork' : 'sprinkle';
+  const x = W + 120;
+  if (kind === 'sprinkle') {
+    // little arcs of 3 sprinkles: some low enough to grab while running,
+    // some up at jump height
+    const baseY = GROUND_Y - 70 - rnd() * 220;
+    for (let i = 0; i < 3; i++) {
+      state.items.push({ kind, x: x + i * 56, y: baseY, w: 26, h: 26, got: false });
+    }
+  } else if (kind === 'spill') {
+    state.items.push({ kind, x, y: GROUND_Y, w: 150 + rnd() * 60, h: 34, got: false });
+  } else {
+    // fork: tines stick 34 px above the handle, so the hitbox covers them
+    state.items.push({ kind, x, y: GROUND_Y, w: 44, h: 184, got: false });
+  }
+}
+
+function hitDonut(it) {
+  // donut circle vs item box, forgiving by 12 px
+  const cx = Math.max(it.x - it.w / 2, Math.min(donut.x, it.x + it.w / 2));
+  const cy = Math.max(it.y - it.h, Math.min(donut.y, it.y));
+  const dx = donut.x - cx, dy = donut.y - cy;
+  return dx * dx + dy * dy < (donut.r - 12) * (donut.r - 12);
+}
+
+function update() {
+  if (state.mode !== 'play') return;
+  state.time += 1 / 60;
+  state.dist += state.speed;
+  state.score = Math.floor(state.dist / 10) + state.sprinkles * 5;
+  state.speed = Math.min(22, 9 + state.time * 0.16);
+
+  // physics
+  donut.vy += GRAVITY;
+  donut.y += donut.vy;
+  donut.rot += state.speed * 0.012;
+  if (donut.y >= GROUND_Y - donut.r) {
+    donut.y = GROUND_Y - donut.r;
+    if (!donut.onGround) { donut.squash = 0.22; burst(donut.x, GROUND_Y, 5, '#ffd6ec'); }
+    donut.vy = 0; donut.onGround = true;
+  }
+  donut.squash *= 0.86;
+
+  // demo autopilot: jump when a hazard is close and we are grounded.
+  // The look-ahead grows with speed so the jump still clears at full pace.
+  if (DEMO && donut.onGround) {
+    const lookAhead = 260 + state.speed * 8;
+    for (const it of state.items) {
+      if ((it.kind === 'spill' || it.kind === 'fork') && it.x - donut.x > 0 && it.x - donut.x < lookAhead) {
+        jump();
+        break;
+      }
+    }
+  }
+
+  // spawn
+  spawnT -= state.speed;
+  if (spawnT <= 0) { spawnItem(); spawnT = 620 + rnd() * 420; }
+
+  // move + collide
+  for (const it of state.items) {
+    it.x -= state.speed;
+    if (!it.got && hitDonut(it)) {
+      it.got = true;
+      if (it.kind === 'sprinkle') {
+        state.sprinkles++;
+        burst(it.x, it.y, 10, '#ffe14d');
+      } else {
+        state.lives--;
+        flash = 14;
+        state.shake = 14;
+        burst(donut.x, donut.y, 16, '#ff5a5a');
+        if (state.lives <= 0) {
+          state.mode = 'over';
+          if (state.score > state.best) {
+            state.best = state.score;
+            try { localStorage.setItem('donut-dash-best', String(state.best)); } catch (e) {}
+          }
+        }
+      }
+    }
+  }
+  state.items = state.items.filter((it) => it.x > -240 && !(it.got && it.kind === 'sprinkle'));
+
+  for (const p of state.parts) { p.x += p.vx; p.y += p.vy; p.vy += 0.5; p.life--; }
+  state.parts = state.parts.filter((p) => p.life > 0);
+  if (state.shake > 0) state.shake--;
+  if (flash > 0) flash--;
+}
+
+// ---- drawing ----
+function drawDonut(x, y, r, rot, sq) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.scale(1 + sq, 1 - sq);
+  // dough
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#f2b56b'; ctx.fill();
+  ctx.lineWidth = 5; ctx.strokeStyle = '#d18a3d'; ctx.stroke();
+  // frosting
+  ctx.beginPath();
+  for (let a = 0; a < Math.PI * 2; a += 0.22) {
+    const rr = r * (0.82 + 0.1 * Math.sin(a * 5 + 1.3));
+    const px = Math.cos(a) * rr, py = Math.sin(a) * rr;
+    if (a === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath(); ctx.fillStyle = '#ff6fa5'; ctx.fill();
+  // sprinkles
+  const cols = ['#fff', '#ffe14d', '#7ee7ff', '#b6ff7e', '#c9a7ff'];
+  for (let i = 0; i < 14; i++) {
+    const a = i * 2.39996, rr = r * (0.28 + 0.42 * ((i * 37 % 10) / 10));
+    ctx.save();
+    ctx.translate(Math.cos(a) * rr, Math.sin(a) * rr);
+    ctx.rotate(a * 2);
+    ctx.fillStyle = cols[i % cols.length];
+    ctx.fillRect(-7, -2.5, 14, 5);
+    ctx.restore();
+  }
+  // hole
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.26, 0, Math.PI * 2);
+  ctx.fillStyle = '#2b1a3d'; ctx.fill();
+  ctx.lineWidth = 4; ctx.strokeStyle = '#d18a3d'; ctx.stroke();
+  // face
+  ctx.fillStyle = '#2b1a3d';
+  ctx.beginPath(); ctx.arc(-r * 0.34, -r * 0.08, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(r * 0.02, -r * 0.08, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-r * 0.16, r * 0.2, 12, 0.15 * Math.PI, 0.85 * Math.PI);
+  ctx.lineWidth = 5; ctx.strokeStyle = '#2b1a3d'; ctx.stroke();
+  ctx.restore();
+}
+
+function drawBackground(t) {
+  // bakery dusk sky
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#3b2360'); g.addColorStop(0.55, '#7a3b6e'); g.addColorStop(1, '#e2607f');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // sun / oven glow
+  ctx.beginPath(); ctx.arc(1560, 300, 130, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffd166'; ctx.fill();
+  ctx.beginPath(); ctx.arc(1560, 300, 170, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,209,102,0.18)'; ctx.fill();
+  // skyline: bakery rooftops, parallax slow
+  ctx.fillStyle = '#2b1a3d';
+  const off = (t * 30) % 320;
+  for (let i = -1; i < 8; i++) {
+    const bx = i * 320 - off;
+    ctx.fillRect(bx, 640, 220, 240);
+    ctx.beginPath(); ctx.moveTo(bx - 20, 640); ctx.lineTo(bx + 110, 560); ctx.lineTo(bx + 240, 640); ctx.closePath(); ctx.fill();
+  }
+  // windows
+  ctx.fillStyle = '#ffd166';
+  for (let i = -1; i < 8; i++) {
+    const bx = i * 320 - off;
+    if ((i + 40) % 2 === 0) ctx.fillRect(bx + 60, 700, 34, 44);
+    if ((i + 41) % 3 === 0) ctx.fillRect(bx + 140, 760, 34, 44);
+  }
+  // counter top
+  ctx.fillStyle = '#5b3a6e'; ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  ctx.fillStyle = '#7a4a86'; ctx.fillRect(0, GROUND_Y, W, 10);
+  // counter tiles scrolling
+  ctx.fillStyle = '#6b4478';
+  const toff = (t * state.speed * 10) % 160;
+  for (let x = -toff; x < W; x += 160) ctx.fillRect(x, GROUND_Y + 60, 6, H - GROUND_Y - 60);
+}
+
+function drawItem(it) {
+  if (it.kind === 'sprinkle') {
+    ctx.save();
+    ctx.translate(it.x, it.y);
+    ctx.rotate(0.5);
+    ctx.fillStyle = '#ffe14d';
+    ctx.fillRect(-13, -4, 26, 8);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(-13, -4, 26, 3);
+    ctx.restore();
+    return;
+  }
+  if (it.kind === 'spill') {
+    ctx.fillStyle = '#4a2c14';
+    ctx.beginPath();
+    ctx.ellipse(it.x, GROUND_Y - 6, it.w / 2, 16, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#6b4226';
+    ctx.beginPath();
+    ctx.ellipse(it.x - it.w * 0.18, GROUND_Y - 10, it.w / 4, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = '700 30px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('☕', it.x, GROUND_Y - 44);
+    return;
+  }
+  // fork: tines up
+  ctx.fillStyle = '#cfd6e4';
+  ctx.fillRect(it.x - 6, GROUND_Y - it.h, 12, it.h);
+  for (let i = -1; i <= 1; i++) {
+    ctx.fillRect(it.x + i * 16 - 4, GROUND_Y - it.h - 34, 8, 40);
+  }
+  ctx.fillStyle = '#9aa3b5';
+  ctx.fillRect(it.x - 22, GROUND_Y - it.h - 34, 44, 8);
+}
+
+function drawHUD() {
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#fff';
+  ctx.font = '800 64px system-ui, sans-serif';
+  ctx.fillText('🍩 ' + state.score, 48, 96);
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.fillStyle = '#ffe14d';
+  ctx.fillText('✦ sprinkles ' + state.sprinkles, 50, 152);
+  ctx.fillStyle = '#fff';
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.fillText('BEST ' + state.best, 50, 200);
+  // lives: little donuts
+  for (let i = 0; i < 3; i++) {
+    ctx.globalAlpha = i < state.lives ? 1 : 0.25;
+    drawDonut(W - 90 - i * 90, 70, 30, 0, 0);
+    ctx.globalAlpha = 1;
+  }
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#fff8';
+  ctx.font = '700 30px system-ui, sans-serif';
+  ctx.fillText(Math.floor(state.time) + 's', W - 48, 150);
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(43,26,61,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe14d';
+  ctx.font = '800 150px system-ui, sans-serif';
+  ctx.fillText('DONUT DASH', W / 2, 330);
+  ctx.fillStyle = '#fff';
+  ctx.font = '600 46px system-ui, sans-serif';
+  ctx.fillText('One prompt. One donut. Zero mercy from the coffee.', W / 2, 420);
+  drawDonut(W / 2, 620, 120, 0.2, 0);
+  ctx.fillStyle = '#fff';
+  ctx.font = '800 54px system-ui, sans-serif';
+  ctx.fillText('CLICK OR PRESS SPACE TO RUN', W / 2, 880);
+  ctx.fillStyle = '#ffb3d1';
+  ctx.font = '600 34px system-ui, sans-serif';
+  ctx.fillText('Jump the spills · dodge the forks · eat the sprinkles', W / 2, 950);
+}
+
+function drawOver() {
+  ctx.fillStyle = 'rgba(43,26,61,0.6)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ff6fa5';
+  ctx.font = '800 130px system-ui, sans-serif';
+  ctx.fillText('SPLAT!', W / 2, 380);
+  ctx.fillStyle = '#fff';
+  ctx.font = '800 72px system-ui, sans-serif';
+  ctx.fillText('SCORE ' + state.score, W / 2, 500);
+  ctx.font = '600 44px system-ui, sans-serif';
+  ctx.fillText(state.score >= state.best && state.score > 0 ? 'NEW BEST! 🍩' : 'BEST ' + state.best, W / 2, 580);
+  ctx.font = '700 48px system-ui, sans-serif';
+  ctx.fillText('CLICK TO RUN AGAIN', W / 2, 720);
+}
+
+let t = 0;
+function frame() {
+  t += 1 / 60;
+  update();
+  ctx.save();
+  if (state.shake > 0) ctx.translate((rnd() - 0.5) * state.shake, (rnd() - 0.5) * state.shake);
+  drawBackground(t);
+  for (const it of state.items) drawItem(it);
+  for (const p of state.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / 30);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 4, p.y - 4, 8, 8);
+  }
+  ctx.globalAlpha = 1;
+  if (state.mode !== 'title') drawDonut(donut.x, donut.y, donut.r, donut.rot, donut.squash);
+  if (state.mode === 'play' || state.mode === 'over') drawHUD();
+  if (state.mode === 'title') drawTitle();
+  if (state.mode === 'over') drawOver();
+  ctx.restore();
+  if (flash > 0) {
+    ctx.fillStyle = 'rgba(255,60,60,' + (flash / 14) * 0.35 + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  requestAnimationFrame(frame);
+}
+
+addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); jump(); }
+});
+addEventListener('pointerdown', jump);
+if (DEMO) reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
